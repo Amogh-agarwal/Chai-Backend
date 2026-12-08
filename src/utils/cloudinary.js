@@ -8,7 +8,7 @@ cloudinary.config({
   api_secret: process.env.CLOUDINARY_API_SECRET 
 });
 
-const uploadToCloudinary = async (filePath) => {
+const uploadOnCloudinary = async (filePath) => {
     try {
         if(!filePath) return null;
 
@@ -25,4 +25,4 @@ const uploadToCloudinary = async (filePath) => {
     }
 }
 
-export {uploadToCloudinary}
+export {uploadOnCloudinary}
