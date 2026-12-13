@@ -1,88 +1,292 @@
+
 import { asyncHandler } from "../utils/asyncHandler.js";
-import {ApiError} from "../utils/apiErroe.js";
+import { ApiError } from "../utils/apiErroe.js";
 import { User } from "../models/user.models.js";
-import {uploadOnCloudinary} from "../utils/cloudinary.js";
+import { uploadOnCloudinary } from "../utils/cloudinary.js";
+import { ApiResponse } from "../utils/apiResponse.js";
+import jwt from "jsonwebtoken";
 
 
+// GENERATE ACCESS AND REFRESH TOKENS
 
-const registerUser = asyncHandler( async (req, res) => {
+const generateAccessAndRefreshTokens = async (userId) => {
+    try {
+        const user = await User.findById(userId);
 
-    // 1. get user details from frontend
-    // 2. validation - not empty
-    // 3. check if user already exists: username, email
-    // 4. check for images, check for avatar
-    // 5. upload them to cloudinary, avatar
-    // 6. create user object - create entry in db
-    // 7. remove password and refresh token field from response
-    // 8. check for user creation
-    // 9. return res
+        if (!user) {
+            throw new ApiError(404, "User not found");
+        }
 
-    //1
-    const {fullname, username, email, password } = req.body;
-    console.log(email)
+        const accessToken = user.generateAccessToken();
+        const refreshToken = user.generateRefreshToken();
 
-    //2
-    if([fullname, username, email, password].some((field) => !field.trim()=== ""))  
-        {
-        throw new ApiError("All fields are required", 400)
+        user.refreshToken = refreshToken;
+
+        await user.save({ validateBeforeSave: false });
+
+        return { accessToken, refreshToken };
+
+    } catch (error) {
+        if (error instanceof ApiError) {
+            throw error;
+        }
+
+        throw new ApiError(
+            500,
+            "Something went wrong while generating access and refresh tokens"
+        );
+    }
+};
+
+
+// REGISTER USER
+
+const registerUser = asyncHandler(async (req, res) => {
+
+    const { fullName, username, email, password } = req.body;
+
+    // Validation
+    if (
+        [fullName, username, email, password].some(
+            (field) => !field || field.trim() === ""
+        )
+    ) {
+        throw new ApiError(400, "All fields are required");
     }
 
-    //3
+    // Check existing user
     const existedUser = await User.findOne({
-        $or: [
-            {username: username},
-            {email: email}
-        ]
-    })
-    if(existedUser){
-        throw new ApiError(409, "User already exists" )
+        $or: [{ username }, { email }]
+    });
+
+    if (existedUser) {
+        throw new ApiError(409, "User with email or username already exists");
     }
 
-    //4
-    const avatarLocalpath = req.files?.avatar[0]?.path;
-    const coverImageLocalpath = req.files?.coverImage[0]?.path;
+    // Get local file paths
+    const avatarLocalPath = req.files?.avatar?.[0]?.path;
 
-    if(!avatarLocalpath){
-        throw new ApiError(400, "Avatar is required")
+    let coverImageLocalPath;
+
+    if (
+        req.files &&
+        Array.isArray(req.files.coverImage) &&
+        req.files.coverImage.length > 0
+    ) {
+        coverImageLocalPath = req.files.coverImage[0].path;
     }
 
-    //5
-    const avatar = await uploadOnCloudinary(avatarLocalpath);
-    const coverImage = await uploadOnCloudinary(coverImageLocalpath);
-    
-    if(!avatar)
-    {
-        throw new ApiError(500, "Avatar upload failed")
+    if (!avatarLocalPath) {
+        throw new ApiError(400, "Avatar file is required");
     }
 
-    //6
+    // Upload to Cloudinary
+    const avatar = await uploadOnCloudinary(avatarLocalPath);
+    const coverImage = await uploadOnCloudinary(coverImageLocalPath);
+
+    if (!avatar) {
+        throw new ApiError(400, "Avatar upload failed");
+    }
+
+    // Create user
     const user = await User.create({
-        fullname,
+        fullName,
         username: username.toLowerCase(),
         email,
         password,
-        avatar : avatar.url,
-        coverImage : coverImage?.url || ""
-})
+        avatar: avatar.url,
+        coverImage: coverImage?.url || ""
+    });
 
-    //7
+    // Remove sensitive fields
     const createdUser = await User.findById(user._id).select(
         "-password -refreshToken"
-    )
-
-    //8
+    );
 
     if (!createdUser) {
-        throw new ApiError(500, "Something went wrong while registering the user")
+        throw new ApiError(
+            500,
+            "Something went wrong while registering the user"
+        );
     }
 
-    //9
-
     return res.status(201).json(
-        new ApiResponse(201, createdUser, "User registered successfully")
-    )
-})
+        new ApiResponse(
+            201,
+            createdUser,
+            "User registered successfully"
+        )
+    );
+});
+
+
+// LOGIN USER
+
+const loginUser = asyncHandler(async (req, res) => {
+
+    const { email, username, password } = req.body;
+
+    // Check username or email
+    if (!username && !email) {
+        throw new ApiError(400, "Username or email is required");
+    }
+
+    // Find user
+    const user = await User.findOne({
+        $or: [{ username }, { email }]
+    });
+
+    if (!user) {
+        throw new ApiError(404, "User does not exist");
+    }
+
+    // Check password
+    const isPasswordValid = await user.isPasswordCorrect(password);
+
+    if (!isPasswordValid) {
+        throw new ApiError(401, "Invalid user credentials");
+    }
+
+    // Generate tokens
+    const { accessToken, refreshToken } =
+        await generateAccessAndRefreshTokens(user._id);
+
+    // Get logged-in user without sensitive fields
+    const loggedInUser = await User.findById(user._id).select(
+        "-password -refreshToken"
+    );
+
+    // Cookie options
+    const options = {
+        httpOnly: true,
+        secure: process.env.NODE_ENV === "production"
+    };
+
+    return res
+        .status(200)
+        .cookie("accessToken", accessToken, options)
+        .cookie("refreshToken", refreshToken, options)
+        .json(
+            new ApiResponse(
+                200,
+                {
+                    user: loggedInUser,
+                    accessToken,
+                    refreshToken
+                },
+                "User logged in successfully"
+            )
+        );
+});
+
+
+// LOGOUT USER
+
+const logoutUser = asyncHandler(async (req, res) => {
+
+    await User.findByIdAndUpdate(
+        req.user._id,
+        {
+            $unset: {
+                refreshToken: 1
+            }
+        },
+        {
+            new: true
+        }
+    );
+
+    const options = {
+        httpOnly: true,
+        secure: process.env.NODE_ENV === "production"
+    };
+
+    return res
+        .status(200)
+        .clearCookie("accessToken", options)
+        .clearCookie("refreshToken", options)
+        .json(
+            new ApiResponse(
+                200,
+                {},
+                "User logged out successfully"
+            )
+        );
+});
+
+
+// REFRESH ACCESS TOKEN
+
+const refreshAccessToken = asyncHandler(async (req, res) => {
+
+    const incomingRefreshToken =
+        req.cookies?.refreshToken || req.body.refreshToken;
+
+    if (!incomingRefreshToken) {
+        throw new ApiError(401, "Unauthorized request");
+    }
+
+    try {
+
+        // Verify refresh token
+        const decodedToken = jwt.verify(
+            incomingRefreshToken,
+            process.env.REFRESH_TOKEN_SECRET
+        );
+
+        // Find user
+        const user = await User.findById(decodedToken?._id);
+
+        if (!user) {
+            throw new ApiError(401, "Invalid refresh token");
+        }
+
+        // Check if token matches database token
+        if (incomingRefreshToken !== user.refreshToken) {
+            throw new ApiError(401, "Refresh token is expired or used");
+        }
+
+        const options = {
+            httpOnly: true,
+            secure: process.env.NODE_ENV === "production"
+        };
+
+        // Generate new tokens
+        const { accessToken, refreshToken } =
+            await generateAccessAndRefreshTokens(user._id);
+
+        return res
+            .status(200)
+            .cookie("accessToken", accessToken, options)
+            .cookie("refreshToken", refreshToken, options)
+            .json(
+                new ApiResponse(
+                    200,
+                    {
+                        accessToken,
+                        refreshToken
+                    },
+                    "Access token refreshed"
+                )
+            );
+
+    } catch (error) {
+
+        if (error instanceof ApiError) {
+            throw error;
+        }
+
+        throw new ApiError(
+            401,
+            error?.message || "Invalid refresh token"
+        );
+    }
+});
+
 
 export {
-    registerUser
-}
+    registerUser,
+    loginUser,
+    logoutUser,
+    refreshAccessToken
+};
