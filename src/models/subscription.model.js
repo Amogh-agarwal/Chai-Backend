@@ -14,7 +14,7 @@ const subscriptionSchema = new Schema(
     { timestamps: true }
 );
 
-export const Subsciption = mongoose.model(
+export const Subscription = mongoose.model(
     "Subscription",
     subscriptionSchema
 );
